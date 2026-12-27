@@ -1,0 +1,357 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Piano Mania: Infinity</title>
+<style>
+html,body{margin:0;height:100%;background:#0e1020;color:#eef;font:15px system-ui;-webkit-user-select:none;user-select:none}
+body{display:flex;flex-direction:column;padding:env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);box-sizing:border-box}
+.bar{display:flex;flex-wrap:wrap;gap:6px;padding:6px;align-items:center}
+button,select,input{font:inherit}button,select{padding:6px;border-radius:8px}
+#menu{overflow:auto;flex:1}#songs{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;padding:8px}
+.card{background:#1b1f38;border-radius:12px;overflow:hidden;padding-bottom:6px;text-align:center}
+.art{height:90px;background-size:cover;background-position:center;font-size:44px;line-height:90px}
+canvas{flex:1;min-height:0;width:100%;touch-action:none}[hidden]{display:none!important}
+</style></head><body>
+<div id="menu">
+<div class="bar"><b>Piano Mania: Infinity 0.2</b>
+<select id="mode"><option value="roll">Piano roll (88 keys)</option><option value="mania">Mania (4 lanes)</option></select>
+<select id="diff"><option>Easy</option><option selected>Normal</option><option>Hard</option><option>Expert</option></select></div>
+<div class="bar">Offset ms <input id="offset" type="number" step="5" style="width:4em"><button id="cal">Calibrate</button>
+Line <input id="line" type="range" min="60" max="92">Speed <input id="speed" type="range" min="6" max="30"></div>
+<div class="bar"><button id="midi">Connect keyboard</button><label>Import MIDI/OSZ <input id="file" type="file" multiple></label><button id="new">New chart</button></div>
+<div class="bar" id="status">Scores and settings are saved on this device.</div><div id="songs"></div></div>
+<div class="bar" id="top" hidden><button id="back">Back</button><span id="hud"></span>
+<span id="tools" hidden><select id="len"><option value=".2">Tap</option><option value=".5">Hold ½s</option><option value="1">Hold 1s</option><option value="2">Hold 2s</option></select>
+<button id="down">▼</button><button id="up">▲</button><button id="left">◀</button><button id="right">▶</button><button id="save">Save</button></span></div>
+<canvas id="view" hidden></canvas>
+<script>
+const $=id=>document.getElementById(id),canvas=$('view'),g=canvas.getContext('2d');
+const BLACK=[1,3,6,8,10],WHITE=[...Array(88)].map((_,i)=>i+21).filter(k=>!BLACK.includes(k%12));
+const DIFF={Easy:[.45,1,1.5],Normal:[.22,2,1.2],Hard:[.1,3,1],Expert:[0,99,.8]};
+let store={set:{mode:'roll',diff:'Normal',offset:0,line:82,speed:12},scores:{},songs:[]};
+try{Object.assign(store,JSON.parse(localStorage.getItem('pm2'))||{})}catch{}
+const persist=()=>{try{localStorage.setItem('pm2',JSON.stringify(store))}catch{$('status').textContent='Storage is full or blocked: not saved.'}};
+const songs=[],held=new Set(),voices={},pointers={};
+let screen='menu',song,notes=[],counts,total,startAt,audio,timer,ctx,out,pedal=false,cursor=0,octave=48,draft,cal;
+// ---------- rating and pp (simplified osu!mania model) ----------
+function stars(n) {
+  const col = {}, last = {}, ends = {[n[0].key]: n[0].end};
+  let overall = 0, high = 0, peak = 0, prev = n[0].start, edge = Math.ceil(prev / .4) * .4;
+  const peaks = [];
+  last[n[0].key] = prev;
+  for (const x of n.slice(1)) {
+    while (x.start > edge) {
+      peaks.push(peak);
+      peak = high * .125 ** (edge - prev) + overall * .3 ** (edge - prev);
+      edge += .4;
+    }
+    const hold = Object.values(ends).some(e => e > x.end + .001) ? 1.25 : 1;
+    col[x.key] = (col[x.key] || 0) * .125 ** (x.start - (last[x.key] || 0)) + 2 * hold;
+    high = x.start - prev <= .001 ? Math.max(high, col[x.key]) : col[x.key];
+    overall = overall * .3 ** (x.start - prev) + hold;
+    peak = Math.max(peak, high + overall);
+    prev = last[x.key] = x.start;
+    ends[x.key] = x.end;
+  }
+  peaks.push(peak);
+  return .018 * peaks.sort((a, b) => b - a).reduce((s, p, i) => s + p * .9 ** i, 0);
+}
+// ---------- MIDI files ----------
+function parseMidi(buffer) {
+  const b = new Uint8Array(buffer);
+  let p = 0;
+  const num = n => { let v = 0; while (n--) v = v * 256 + b[p++]; return v; };
+  const vlq = () => { let v = 0, c; do { c = b[p++]; v = v * 128 + (c & 127); } while (c & 128); return v; };
+  if (num(4) !== 0x4d546864) throw Error('Not a MIDI file');
+  const size = num(4); num(2); num(2);
+  const division = num(2);
+  if (division & 0x8000) throw Error('Unsupported MIDI timing');
+  p = 8 + size;
+  const raw = [], tempos = [];
+  while (p + 8 <= b.length) {
+    const id = num(4), length = num(4), end = p + length;
+    if (id !== 0x4d54726b) { p = end; continue; }
+    let tick = 0, status = 0;
+    const open = {};
+    while (p < end) {
+      tick += vlq();
+      if (b[p] & 128) status = b[p++];
+      if (status === 255) {
+        const type = b[p++], n = vlq();
+        if (type === 81) tempos.push([tick, b[p] << 16 | b[p+1] << 8 | b[p+2]]);
+        p += n;
+      } else if (status === 240 || status === 247) {
+        const n = vlq(); p += n;
+      } else {
+        const kind = status & 240, channel = status & 15, key = b[p++];
+        const velocity = kind === 192 || kind === 208 ? 0 : b[p++];
+        const slot = channel * 128 + key;
+        if (channel === 9 || key < 21 || key > 108) continue;
+        if (kind === 144 && velocity) (open[slot] ||= []).push(tick);
+        else if ((kind === 128 || kind === 144) && open[slot]?.length) raw.push([key, open[slot].shift(), tick]);
+      }
+    }
+    p = end;
+  }
+  tempos.sort((a, b) => a[0] - b[0]);
+  const seconds = t => {
+    let total = 0, at = 0, tempo = 500000;
+    for (const [when, next] of tempos) {
+      if (when >= t) break;
+      total += (when - at) * tempo; at = when; tempo = next;
+    }
+    return (total + (t - at) * tempo) / division / 1e6;
+  };
+  return raw.map(([key, on, off]) => ({key, start: seconds(on), end: seconds(off)}));
+}
+
+// ---------- OSZ (zip) ----------
+async function unzip(buffer) {
+  const v = new DataView(buffer), u16 = i => v.getUint16(i, true), u32 = i => v.getUint32(i, true);
+  let e = buffer.byteLength - 22;
+  while (e >= 0 && u32(e) !== 0x06054b50) e--;
+  if (e < 0) throw Error('Not a zip file');
+  const files = {};
+  let p = u32(e + 16);
+  for (let i = 0; i < u16(e + 10); i++) {
+    const method = u16(p + 10), packed = u32(p + 20), n = u16(p + 28), at = u32(p + 42);
+    const name = new TextDecoder().decode(new Uint8Array(buffer, p + 46, n));
+    p += 46 + n + u16(p + 30) + u16(p + 32);
+    if (!/\.(osu|mp3|ogg|wav|jpe?g|png)$/i.test(name)) continue;
+    let data = new Blob([new Uint8Array(buffer, at + 30 + u16(at + 26) + u16(at + 28), packed)]);
+    if (method === 8) data = await new Response(data.stream().pipeThrough(new DecompressionStream('deflate-raw'))).blob();
+    files[name.toLowerCase()] = data;
+  }
+  return files;
+}
+
+async function loadOsz(buffer) {
+  const files = await unzip(buffer);
+  let added = 0;
+  for (const name in files) {
+    if (!name.endsWith('.osu')) continue;
+    let section = '';
+    const info = {}, objects = [];
+    for (const line of (await files[name].text()).split(/\r?\n/)) {
+      if (line.startsWith('[')) section = line.trim();
+      else if (section === '[HitObjects]' && line) objects.push(line.split(','));
+      else if (line.includes(':')) info[line.slice(0, line.indexOf(':')).trim()] = line.slice(line.indexOf(':') + 1).trim();
+    }
+    const keys = Math.floor(+info.CircleSize);
+    if (info.Mode !== '3' || !(keys >= 1 && keys <= 88)) continue;
+    const first = Math.max(0, Math.min(WHITE.length - keys, 23 - Math.floor(keys / 2)));
+    const list = objects.map(f => {
+      const column = Math.max(0, Math.min(keys - 1, Math.floor(f[0] * keys / 512)));
+      const end = f[3] & 128 ? parseInt(f[5]) : +f[2];
+      return {key: keys <= WHITE.length ? WHITE[first + column] : 21 + column, start: f[2] / 1000, end: end / 1000};
+    });
+    const sound = files[(info.AudioFilename || '').toLowerCase()];
+    const bg = objectsArt(await files[name].text()), image = files[bg];
+    if (addSong(`${info.Title} [${info.Version}]`, list, +(info.OverallDifficulty ?? 8), sound && URL.createObjectURL(sound), image && URL.createObjectURL(image))) added++;
+  }
+  if (!added) throw Error('No osu!mania maps inside');
+}
+
+$('file').onchange = async e => {
+  for (const file of e.target.files) {
+    try {
+      const buffer = await file.arrayBuffer();
+      if (/\.osz$/i.test(file.name)) await loadOsz(buffer);
+      else if (!addSong(file.name, parseMidi(buffer))) throw Error('No piano notes found');
+      $('status').textContent = 'Imported ' + file.name;
+    } catch (err) {
+      $('status').textContent = `Couldn't import ${file.name}: ${err.message}`;
+    }
+  }
+};
+
+const objectsArt=t=>(t.match(/^0,0,"([^"]+\.(?:jpe?g|png))"/im)?.[1]||'').toLowerCase();
+
+const laneOf=k=>(WHITE.indexOf(BLACK.includes(k%12)?k-1:k)-23+400)%4;
+const idOf=k=>store.set.mode==='mania'?laneOf(k):k;
+function chart(s){
+  const [gap,chord]=DIFF[store.set.diff],free={},list=[];let last=-9,size=0;
+  for(const n of s.notes){
+    const same=n.start-last<.02;
+    if(same?size>=chord:n.start-last<gap)continue;
+    const id=idOf(n.key);if(n.start<(free[id]??-9))continue;
+    if(same)size++;else{size=1;last=n.start}
+    free[id]=Math.max(n.end,n.start+.05);list.push({...n,id});
+  }
+  return list;
+}
+function addSong(title,list,od=8,url=null,art=null,keep=true){
+  if(!list.length)return false;
+  list.sort((a,b)=>a.start-b.start);
+  const s={title,notes:list,od,url,art};songs.push(s);
+  if(keep){store.songs.push({title,od,notes:list.map(n=>[n.key,n.start,n.end])});persist()}
+  menu();return true;
+}
+function menu(){
+  $('songs').replaceChildren(...songs.map(s=>{
+    const card=document.createElement('div');card.className='card';
+    const hue=[...s.title].reduce((a,c)=>a+c.charCodeAt(0)*7,0)%360;
+    const art=document.createElement('div');art.className='art';
+    art.style.background=s.art?`center/cover url(${s.art})`:`linear-gradient(135deg,hsl(${hue} 70% 45%),hsl(${hue+70} 70% 25%))`;
+    art.textContent=s.art?'':'🎹';
+    const best=store.scores[[s.title,store.set.mode,store.set.diff]];
+    const text=document.createElement('div');
+    text.textContent=`${s.title} · ${stars(chart(s)).toFixed(2)}★ · ${best?`Best ${best.score} (${best.acc}%)`:'No score yet'}`;
+    const play=document.createElement('button'),edit=document.createElement('button');
+    play.textContent='Play';play.onclick=()=>begin(s);edit.textContent='Edit';edit.onclick=()=>editor(s);
+    card.append(art,text,play,' ',edit);return card;
+  }));
+}
+function audioOn(){
+  if(!ctx){ctx=new AudioContext();out=ctx.createDynamicsCompressor();out.connect(ctx.destination)}
+  ctx.resume();
+}
+function sound(key,vel){
+  audioOn();
+  const t=ctx.currentTime,f=440*2**((key-69)/12),gain=ctx.createGain(),filter=ctx.createBiquadFilter();
+  filter.frequency.setValueAtTime(Math.min(12000,f*8+1000),t);filter.frequency.setTargetAtTime(f*2,t,.5);
+  gain.gain.setValueAtTime(0,t);gain.gain.linearRampToValueAtTime(vel/127*.22,t+.006);gain.gain.setTargetAtTime(0,t+.01,key<60?1.4:.8);
+  const oscs=[1,.45,.25,.12,.06].map((a,i)=>{
+    const o=ctx.createOscillator(),v=ctx.createGain(),n=i+1;
+    o.frequency.value=f*n*Math.sqrt(1+.0004*n*n);v.gain.value=a;o.connect(v).connect(filter);o.start();o.stop(t+8);return o;
+  });
+  filter.connect(gain).connect(out);voices[key]={gain,oscs};
+}
+function damp(key){
+  const v=voices[key];if(!v||pedal||held.has(key))return;
+  v.gain.gain.cancelScheduledValues(ctx.currentTime);v.gain.gain.setTargetAtTime(0,ctx.currentTime,.08);
+  v.oscs.forEach(o=>o.stop(ctx.currentTime+.6));delete voices[key];
+}
+const clock=()=>(audio&&!audio.paused?audio.currentTime:(performance.now()-startAt)/1000)-store.set.offset/1000;
+const windows=()=>[16,...[64,97,127,151,188].map(x=>x-3*song.od)].map(ms=>ms*DIFF[store.set.diff][2]/1000);
+function press(key,vel=90){
+  if(cal)return tapCal();
+  if(held.has(key))return;held.add(key);sound(key,vel);
+  if(screen==='edit'){draft.push({key,start:cursor,end:cursor+ +$('len').value});clearTimeout(timer);timer=setTimeout(()=>cursor+=.5,150);return}
+  if(screen!=='play')return;
+  const t=clock(),w=windows(),id=idOf(key);
+  const n=notes.find(n=>!n.done&&!n.holding&&n.id===id&&Math.abs(n.start-t)<=w[5]);
+  if(!n)return;
+  const d=Math.abs(n.start-t);counts[w.findIndex(x=>d<=x)]++;
+  if(n.end-n.start>.25&&d<=w[4]){n.holding=true;n.by=key}else n.done=true;
+}
+function release(key){
+  if(!held.delete(key))return;damp(key);
+  if(screen!=='play')return;
+  for(const n of notes)if(n.holding&&n.by===key){n.holding=false;n.done=true;counts[clock()>=n.end-windows()[4]?0:5]++}
+}
+function show(s){
+  screen=s;$('menu').hidden=s!=='menu';$('top').hidden=canvas.hidden=s==='menu';$('tools').hidden=s!=='edit';
+}
+function halt(){clearTimeout(timer);audio?.pause();audio=null;cal=null;[...held].forEach(k=>{held.delete(k);damp(k)})}
+function begin(s){
+  halt();audioOn();song=s;notes=chart(s);const sr=stars(notes);song.pp=(a,h)=>8*Math.max(sr-.15,.05)**2.2*Math.max(0,5*a-4)*(1+.1*Math.min(1,h/1500));counts=[0,0,0,0,0,0];
+  total=notes.length+notes.filter(n=>n.end-n.start>.25).length;
+  startAt=performance.now()+3000;show('play');
+  if(s.url){const a=audio=new Audio(s.url);timer=setTimeout(()=>a.play().catch(()=>$('hud').textContent='Audio failed'),3000)}
+}
+function editor(s){
+  halt();audioOn();draft=s?s.notes.map(n=>({...n})):[];song=s;cursor=0;show('edit');
+}
+$('back').onclick=()=>{halt();show('menu');menu()};
+$('new').onclick=()=>editor();
+$('up').onclick=()=>cursor+=2;$('down').onclick=()=>cursor=Math.max(0,cursor-2);
+$('left').onclick=()=>octave=Math.max(24,octave-12);$('right').onclick=()=>octave=Math.min(84,octave+12);
+$('save').onclick=()=>{
+  const name=draft.length&&prompt('Chart name',song?song.title+' (edit)':'My chart');
+  if(name){addSong(name,draft,song?.od,song?.url,song?.art);$('back').onclick()}
+};
+for(const id of ['mode','diff','offset','line','speed']){
+  $(id).value=store.set[id];
+  $(id).onchange=()=>{store.set[id]=id==='mode'||id==='diff'?$(id).value:+$(id).value;persist();menu()};
+}
+$('cal').onclick=()=>{
+  audioOn();const first=ctx.currentTime+1;cal={first,taps:[]};
+  for(let i=0;i<8;i++){const o=ctx.createOscillator();o.frequency.value=1000;o.connect(out);o.start(first+i*.6);o.stop(first+i*.6+.04)}
+  $('status').textContent='Tap this text or play any key on each click.';
+  setTimeout(()=>{
+    if(!cal)return;const d=cal.taps.sort((a,b)=>a-b);cal=null;
+    if(d.length<4)return $('status').textContent='Too few taps. Try again.';
+    store.set.offset=$('offset').value=Math.round(d[d.length>>1]*1000);persist();
+    $('status').textContent=`Offset set to ${store.set.offset} ms.`;
+  },6200);
+};
+function tapCal(){const x=ctx.currentTime-cal.first,i=Math.round(x/.6);if(i>=0&&i<8)cal.taps.push(x-i*.6)}
+$('status').onpointerdown=()=>cal&&tapCal();
+$('midi').onclick=async()=>{
+  audioOn();
+  if(!navigator.requestMIDIAccess)return $('status').textContent='No Web MIDI here. On iPhone, open this page in MIDIWeb Browser.';
+  try{
+    const access=await navigator.requestMIDIAccess();
+    const wire=()=>{
+      let c=0;
+      for(const input of access.inputs.values()){c++;input.onmidimessage=({data:[s,k,v]})=>{
+        const type=s&240;
+        if(type===144&&v)press(k,v);else if(type===128||type===144)release(k);
+        else if(type===176&&k===64){pedal=v>63;if(!pedal)Object.keys(voices).forEach(x=>damp(+x))}
+      }}
+      $('status').textContent=c?`${c} keyboard(s) connected`:'No keyboard found.';
+    };
+    access.onstatechange=wire;wire();
+  }catch{$('status').textContent='MIDI access was blocked.'}
+};
+const TYPE='awsedftgyhujkolp;',typed=c=>store.set.mode==='mania'&&'dfjk'.includes(c)?WHITE[23+'dfjk'.indexOf(c)]:TYPE.includes(c)?60+TYPE.indexOf(c):0;
+onkeydown=e=>{const k=e.key.length===1&&typed(e.key.toLowerCase());if(k&&!e.repeat&&e.target.tagName!=='INPUT')press(k)};
+onkeyup=e=>{const k=e.key.length===1&&typed(e.key.toLowerCase());if(k)release(k)};
+canvas.onpointerdown=e=>{
+  const x=e.offsetX/canvas.clientWidth,y=e.offsetY/canvas.clientHeight;
+  if(screen==='edit'){
+    const key=octave+Math.floor(x*24),t=cursor+Math.floor((1-y)*16)/4;
+    const i=draft.findIndex(n=>n.key===key&&t+.25>n.start&&t<n.end);
+    if(i>=0)draft.splice(i,1);else{draft.push({key,start:t,end:t+ +$('len').value});sound(key,80);setTimeout(()=>damp(key),300)}
+    return;
+  }
+  const k=store.set.mode==='mania'?WHITE[23+Math.min(3,Math.floor(x*4))]:21+Math.min(87,Math.floor(x*88));
+  pointers[e.pointerId]=k;press(k);
+};
+onpointerup=onpointercancel=e=>{if(pointers[e.pointerId]){release(pointers[e.pointerId]);delete pointers[e.pointerId]}};
+function box(x,y,w,h,color){g.fillStyle=color;g.beginPath();g.roundRect?g.roundRect(x,y,w,h,Math.min(5,w/3)):g.rect(x,y,w,h);g.fill()}
+function frame(){
+  requestAnimationFrame(frame);
+  if(screen==='menu')return;
+  const W=canvas.clientWidth,H=canvas.clientHeight;
+  if(canvas.width!==W||canvas.height!==H){canvas.width=W;canvas.height=H}
+  g.clearRect(0,0,W,H);
+  if(screen==='edit'){
+    const w=W/24,px=H/4;
+    for(let i=0;i<24;i++){box(i*w,0,w-1,H,BLACK.includes((octave+i)%12)?'#171a30':'#242945');if(!((octave+i)%12)){g.fillStyle='#889';g.fillText('C'+((octave+i)/12-1),i*w+2,H-4)}}
+    for(let t=0;t<=16;t++)box(0,H-t*px/4,W,1,t%4?'#ffffff18':'#ffffff55');
+    for(const n of draft){const y=H-(n.end-cursor)*px;box((n.key-octave)*w+1,y,w-2,(n.end-n.start)*px-2,'#ff5c9a')}
+    $('hud').textContent=`${cursor.toFixed(1)}s · ${draft.length} notes · tap to add or remove`;return;
+  }
+  const mania=store.set.mode==='mania',line=H*store.set.line/100,now=clock(),px=line*store.set.speed/14,w=W/(mania?4:88),w5=windows();
+  const xOf=k=>(mania?laneOf(k):k-21)*w;
+  for(let i=0;i<(mania?4:88);i++){
+    const key=mania?WHITE[23+i]:21+i,on=mania?[...held].some(k=>laneOf(k)===i):held.has(key),black=!mania&&BLACK.includes(key%12);
+    box(i*w,0,w-1,line,black?'#0e1020':'#181c33');
+    box(i*w,line+4,w-1,H-line-4,on?'#3de0ff':black?'#333a52':'#dde');
+  }
+  box(0,line-2,W,4,'#ffd84a');
+  for(const n of notes){
+    const y=line-(n.start-now)*px;if(y<0)break;
+    if(n.holding&&now>=n.end){n.holding=false;n.done=true;counts[0]++}
+    const long=n.end-n.start>.25;
+    if(!n.done&&!n.holding&&now-n.start>w5[4]){n.done=true;counts[5]+=long?2:1}
+    if(n.done)continue;
+    const top=line-(n.end-now)*px,bottom=n.holding?line:y,h=long?Math.max(8,bottom-top):12;
+    box(xOf(n.key)+1,bottom-h,Math.max(2,w-2),h,n.holding?'#7dffb0':BLACK.includes(n.key%12)?'#a46bff':'#ff5c9a');
+  }
+  const hit=counts.reduce((a,b)=>a+b),sum=[320,300,200,100,50,0].reduce((s,v,i)=>s+v*counts[i],0);
+  const acc=hit?sum/(320*hit)*100:100,score=Math.round(1e6*sum/(320*total||1));
+  $('hud').textContent=now<0?`Ready ${Math.ceil(-now)}`:`${score} · ${acc.toFixed(2)}% · ${song.pp(acc/100,hit).toFixed(0)}pp · ${counts[5]} miss`;
+  if(screen==='play'&&now>Math.max(...notes.map(n=>n.end))+1.5){
+    screen='done';audio?.pause();
+    const id=[song.title,store.set.mode,store.set.diff];
+    if(!(store.scores[id]?.score>=score)){store.scores[id]={score,acc:acc.toFixed(1)};persist()}
+  }
+}
+const demo=(list,step,len)=>list.map((key,i)=>({key,start:i*step,end:i*step+len}));
+addSong('C major scale',demo([60,62,64,65,67,69,71,72,71,69,67,65,64,62,60],.5,.2),8,null,null,false);
+addSong('Ode to Joy (holds)',demo([64,64,65,67,67,65,64,62,60,60,62,64,64,62,62],.6,.45),8,null,null,false);
+for(const s of store.songs)addSong(s.title,s.notes.map(([key,start,end])=>({key,start,end})),s.od,null,null,false);
+frame();
+</script></body></html>
